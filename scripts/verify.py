@@ -6,6 +6,7 @@ Runs its own tests first and then checks the working tree. Every problem is prin
 as "file:line: message"; the exit code is 1 if there is any.
 """
 
+import posixpath
 import re
 import subprocess
 import sys
@@ -19,7 +20,7 @@ SITE_URL = "https://adrianpascarella.github.io/simracerap/"
 
 # What GitHub Pages is meant to serve. Anything else must be in _config.yml's `exclude`.
 SITE_SUFFIXES = {".html", ".css", ".svg", ".png", ".jpg", ".webp", ".ico", ".woff2"}
-TEXT_SUFFIXES = {".html", ".css", ".svg", ".py", ".yml", ".md", ".txt", ".json", ""}
+BINARY_SUFFIXES = {".png", ".jpg", ".webp", ".ico", ".woff2"}  # Everything else is text.
 
 VOID = {
     "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta",
@@ -28,11 +29,14 @@ VOID = {
 
 # The repository is public: none of this may appear in any file.
 PRIVATE = [
-    ("absolute local path", re.compile(r"\b[A-Za-z]:[\\/](?!/)\w|/(?:home|Users)/\w")),
-    ("e-mail address", re.compile(r"\b[\w.+-]+@[\w-]+(?:\.[\w-]+)+\b")),
+    ("absolute local path", re.compile(
+        r"\b[A-Za-z]:(?:\\+|/)\w|(?<![\w.])(?:/[a-z])?/(?:home|Users)/\w"
+    )),
+    ("e-mail address", re.compile(r"\b[\w.+-]+@(?!\dx\.)[\w-]+(?:\.[\w-]+)+\b")),
     ("IP address", re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])")),
     ("token or key", re.compile(
         r"\b(?:gh[pousr]_|github_pat_|AIza|ya29\.|GOCSPX-|sk-)[\w-]{10,}"
+        r"|(?<![\w/:])1//[\w-]{20,}"  # Google refresh token
         r"|-----BEGIN [A-Z ]*PRIVATE KEY"
     )),
 ]
@@ -75,7 +79,7 @@ class Page(HTMLParser):
             self._problem(f"<{tag}> repeats the attribute {name}")
         attrs = {name: value or "" for name, value in attrs}
 
-        if tag in self.counts:
+        if tag in self.counts and not self._in_foreign():
             self.counts[tag] += 1
         if tag == "script" or any(name.startswith("on") for name in attrs):
             self._problem("JavaScript is not allowed on this site")
@@ -89,15 +93,27 @@ class Page(HTMLParser):
             self.ids.add(attrs["id"])
         if tag == "meta":
             self._meta(line, attrs)
-        for name in ("href", "src"):
+        for name in ("href", "src", "poster"):
             if name in attrs:
                 self.links.append((line, attrs[name]))
+        for candidate in attrs.get("srcset", "").split(","):
+            if candidate.strip():
+                self.links.append((line, candidate.split()[0]))
+        self._css(line, attrs.get("style", ""))
         if attrs.get("aria-current") == "page":
             self.current.append((line, attrs.get("href", "")))
 
     def handle_startendtag(self, tag, attrs):
-        # HTML ignores the slash in <p/>, so the element stays open.
         self.handle_starttag(tag, attrs)
+        # HTML ignores the slash in <p/>, so the element stays open; SVG honours it.
+        if self._in_foreign():
+            self._open.pop()
+
+    def _in_foreign(self):
+        return any(tag in ("svg", "math") for tag, _ in self._open)
+
+    def _css(self, line, text):
+        self.links += [(line + offset - 1, url) for offset, url in css_links(text)]
 
     def handle_endtag(self, tag):
         if self._open and self._open[-1][0] == tag:
@@ -111,8 +127,11 @@ class Page(HTMLParser):
             self._problem(f"</{tag}> closes nothing")
 
     def handle_data(self, data):
-        if self._open and self._open[-1][0] == "title":
+        tag = self._open[-1][0] if self._open else None
+        if tag == "title" and not self._in_foreign():
             self.title += data
+        elif tag == "style":
+            self._css(self.getpos()[0], data)
 
     def _meta(self, line, attrs):
         if "charset" in attrs:
@@ -175,31 +194,55 @@ def css_links(text):
     ]
 
 
-def link_problem(source, url, files, pages):
+def link_problem(source, url, served, pages):
     """Why `url`, found in the file `source`, does not work; None if it does."""
-    if url.startswith(SITE_URL):
-        url = url[len(SITE_URL):] or "index.html"
-    parts = urlsplit(url)
+    link = url
+    if link.startswith(SITE_URL):
+        source, link = "index.html", link[len(SITE_URL):]
+    parts = urlsplit(link)
+    if parts.scheme == "data":
+        return None
     if parts.scheme or parts.netloc:
         if parts.scheme != "https":
             return f"external link is not https: {url}"
         return None  # Checking it would need the network.
     if parts.path.startswith("/"):
         return f"root-relative link leaves the site's folder: {url}"
-    path = unquote(parts.path) or source
+    path = source
+    if parts.path:
+        path = posixpath.join(posixpath.dirname(source), unquote(parts.path))
+        if path.endswith(("/", "/.", "/..")) or path in (".", ".."):
+            path = posixpath.join(path, "index.html")
+        path = posixpath.normpath(path)
     # Compared as text: Pages is case-sensitive, Windows is not.
-    if path not in files:
+    if path not in served and path != source:
         return f"broken link: {url}"
-    if parts.fragment and path in pages and unquote(parts.fragment) not in pages[path].ids:
-        return f"broken anchor: {url}"
+    fragment = unquote(parts.fragment)
+    # "#top" always works, even if no element has that id.
+    if fragment and fragment.lower() != "top" and path in pages:
+        if fragment not in pages[path].ids:
+            return f"broken anchor: {url}"
     return None
 
 
-def excluded_paths(config):
-    """The `exclude` list of _config.yml, which is a plain list of strings."""
-    match = re.search(r"^exclude:[ \t]*\n((?:[ \t]*(?:-.*|#.*)?\n?)*)", config, re.M)
-    items = re.findall(r"^[ \t]*-[ \t]*([^\s#]+)", match[1], re.M) if match else []
-    return [item.strip("\"'") for item in items]
+def read_config(config):
+    """The `exclude` list of _config.yml and the problems found reading it.
+
+    Only a plain list of paths is supported. Anything else is a problem, because a
+    misread list could publish work files without notice.
+    """
+    excluded, problems, in_list = [], [], False
+    for number, line in enumerate(config.splitlines(), 1):
+        item = re.fullmatch(r"\s*-\s+([\"']?)([\w./ -]+?)\1\s*(?:#.*)?", line)
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if re.fullmatch(r"exclude:\s*(?:#.*)?", line) and not in_list:
+            in_list = True
+        elif item and in_list:
+            excluded.append(item[2])
+        else:
+            problems.append((number, "only a plain exclude list is supported"))
+    return excluded, problems
 
 
 def is_published(path, excluded):
@@ -217,15 +260,21 @@ def check(files):
     problems = []
     texts = {}
     for path, data in sorted(files.items()):
-        if Path(path).suffix not in TEXT_SUFFIXES:
+        if Path(path).suffix in BINARY_SUFFIXES:
             continue
         try:
-            texts[path] = data.decode("utf-8")
+            texts[path] = data.decode("utf-8").replace("\r\n", "\n")
         except UnicodeDecodeError:
             problems.append((path, 1, "is not UTF-8"))
 
     if "index.html" not in files:
         problems.append(("index.html", 1, "is missing"))
+    excluded, config_problems = read_config(texts.get("_config.yml", ""))
+    problems += [("_config.yml", line, message) for line, message in config_problems]
+    if ".nojekyll" in files:
+        message = "would turn off Jekyll, and with it the exclude list"
+        problems.append((".nojekyll", 1, message))
+    served = {path for path in files if is_published(path, excluded)}
     pages = {path: Page(text) for path, text in texts.items() if path.endswith(".html")}
 
     for path, page in pages.items():
@@ -243,7 +292,7 @@ def check(files):
         else:
             links = []
         for line, url in links:
-            message = link_problem(path, url, files, pages)
+            message = link_problem(path, url, served, pages)
             if message:
                 problems.append((path, line, message))
         for number, content in enumerate(text.splitlines(), 1):
@@ -251,23 +300,21 @@ def check(files):
                 if pattern.search(content):
                     problems.append((path, number, f"private data: {name}"))
 
-    excluded = excluded_paths(texts.get("_config.yml", ""))
-    for path in files:
-        if is_published(path, excluded) and Path(path).suffix not in SITE_SUFFIXES:
+    for path in served:
+        if Path(path).suffix not in SITE_SUFFIXES:
             problems.append((path, 1, "would be published: add it to exclude in _config.yml"))
+        for item in excluded:
+            if path.startswith(item.rstrip("/")):
+                message = f"Jekyll may apply the exclude entry {item} to this name too"
+                problems.append((path, 1, message))
     return sorted(problems)
 
 
-def repo_files(root=ROOT):
-    """Tracked and new files, as they are now; ignored ones never reach Pages."""
-    names = subprocess.run(
-        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-        cwd=root, check=True, capture_output=True,
-    ).stdout.decode("utf-8").split("\0")
-    return {
-        name: (root / name).read_bytes()
-        for name in set(names) if name and (root / name).is_file()
-    }
+def git_names(*options):
+    output = subprocess.run(
+        ["git", "ls-files", "-z", *options], cwd=ROOT, check=True, capture_output=True
+    ).stdout
+    return {name for name in output.decode("utf-8").split("\0") if name}
 
 
 def main():
@@ -278,13 +325,18 @@ def main():
         print("FAILED: no tests were found")
         return 1
 
-    files = repo_files()
+    # Ignored files never reach Pages. New ones only do once they are in git.
+    new = git_names("--others", "--exclude-standard")
+    names = git_names("--cached") | new
+    files = {name: (ROOT / name).read_bytes() for name in names if (ROOT / name).is_file()}
     problems = check(files)
     for path, line, message in problems:
         print(f"{path}:{line}: {message}")
     if problems or not result.wasSuccessful():
         print(f"FAILED: {len(problems)} problem(s) in the site")
         return 1
+    for name in sorted(new):
+        print(f"Note: {name} is not in git yet")
     print(f"OK: {len(files)} files checked")
     return 0
 
