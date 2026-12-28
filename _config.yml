@@ -1,11 +1,6 @@
-# GitHub Pages (Jekyll): qué NO se publica en https://adrianpascarella.github.io/simracerap/
-# La web son solo los .html y el .css de la raíz; el contexto de trabajo y las herramientas
-# viven en el repositorio, pero nunca se sirven (D3).
+# GitHub Pages (Jekyll): what is NOT published at https://adrianpascarella.github.io/simracerap/
+# Only the site itself is served. Names starting with a dot or an underscore never are.
+# scripts/verify.py only understands a plain list of paths here.
 exclude:
-  - docs/
+  - README.md
   - scripts/
-  - factory.json
-  - CLAUDE.md
-  - .claude/
-  - .factory/
-  - .gitignore
