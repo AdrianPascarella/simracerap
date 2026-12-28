@@ -193,6 +193,14 @@ class SiteTest(unittest.TestCase):
             "index.html:15: aria-current marks another page: other.html",
         )
 
+    def test_aria_current_written_in_other_ways(self):
+        page = PAGE.replace("style.css", "../style.css")
+        for href in ("a.html", "./a.html", "../blog/a.html", SITE_URL + "blog/a.html"):
+            with self.subTest(href):
+                link = f'<a href="{href}" aria-current="page">'
+                found = problems({"blog/a.html": page.replace('<a href="other.html#main">', link)})
+                self.assertEqual(found, [])
+
     def test_css(self):
         self.assert_found(
             problems({"style.css": "a {\n"}), "style.css:1: { is never closed"
@@ -250,7 +258,11 @@ class SiteTest(unittest.TestCase):
         for text in (
             "C:" + "\\\\Users\\\\someone",  # Escaped, as in Python or JSON.
             "/c/Us" + "ers/someone",
+            "/mnt/c/Us" + "ers/someone",
+            "The server is 192.168" + ".1.20.",
             '"1/' + "/0g" + "a" * 30 + '"',  # Google refresh token.
+            "refresh_token:1/" + "/0g" + "a" * 30,
+            "refresh_token=1%2F" + "%2F0g" + "a" * 30,
         ):
             with self.subTest(text):
                 self.assertIn("private data", str(problems({"notes.md": text})))
@@ -262,6 +274,13 @@ class SiteTest(unittest.TestCase):
                     problems({name: "ghp_" + "a" * 36}),
                     f"{name}:1: private data: token or key",
                 )
+
+    def test_private_data_inside_an_image(self):
+        files = {name: text.encode("utf-8") for name, text in SITE.items()}
+        files["a.png"] = b"\x89PNG\0\xff tEXtAuthor\0" + b"someone" + b"@example.com\0\x01"
+        self.assertEqual(check(files), [("a.png", 1, "private data: e-mail address")])
+        files["a.png"] = b"\x89PNG\0\xffC:/a\0\xffa@" + b"b.cd\x01"  # Chance matches in pixels.
+        self.assertEqual(check(files), [])
 
     def test_not_utf8(self):
         files = {name: text.encode("utf-8") for name, text in SITE.items()}
@@ -280,7 +299,10 @@ class SiteTest(unittest.TestCase):
 
     def test_config_it_cannot_read_is_a_problem(self):
         # Silently misreading the list could publish work files.
-        for line in ("exclude: [scripts/]", "  - '*.md'", '  - "my notes/', "include:"):
+        for line in (
+            "exclude: [scripts/]", "  - '*.md'", '  - "my notes/', "include:",
+            "  - a.md#b", "    - deeper/",
+        ):
             with self.subTest(line):
                 self.assertIn(
                     "_config.yml:5: only a plain exclude list is supported",

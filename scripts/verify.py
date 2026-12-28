@@ -30,13 +30,13 @@ VOID = {
 # The repository is public: none of this may appear in any file.
 PRIVATE = [
     ("absolute local path", re.compile(
-        r"\b[A-Za-z]:(?:\\+|/)\w|(?<![\w.])(?:/[a-z])?/(?:home|Users)/\w"
+        r"\b[A-Za-z]:(?:\\+|/)\w|(?<![\w.])(?:/mnt)?(?:/[a-z])?/(?:home|Users)/\w"
     )),
     ("e-mail address", re.compile(r"\b[\w.+-]+@(?!\dx\.)[\w-]+(?:\.[\w-]+)+\b")),
-    ("IP address", re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])")),
+    ("IP address", re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?!\w|\.\d)")),
     ("token or key", re.compile(
         r"\b(?:gh[pousr]_|github_pat_|AIza|ya29\.|GOCSPX-|sk-)[\w-]{10,}"
-        r"|(?<![\w/:])1//[\w-]{20,}"  # Google refresh token
+        r"|(?<![\w/])1(?://|%2F%2F)[\w-]{20,}"  # Google refresh token
         r"|-----BEGIN [A-Z ]*PRIVATE KEY"
     )),
 ]
@@ -162,6 +162,10 @@ class Page(HTMLParser):
             require(self.metas.get("description"), "no meta description")
 
 
+def private_data(text):
+    return [f"private data: {name}" for name, pattern in PRIVATE if pattern.search(text)]
+
+
 def css_problems(text):
     """Unbalanced blocks, which silently drop the rules after them, and text sizes in px."""
     # Blank out comments and strings, keeping the line numbers.
@@ -197,12 +201,22 @@ def css_links(text):
     ]
 
 
+def resolve(source, url):
+    """The file a relative `url` found in `source` leads to, as a path from the root."""
+    if url.startswith(SITE_URL):
+        source, url = "index.html", url[len(SITE_URL):]
+    path = unquote(urlsplit(url).path)
+    if not path:
+        return source
+    path = posixpath.join(posixpath.dirname(source), path)
+    if path.endswith(("/", "/.", "/..")) or path in (".", ".."):
+        path = posixpath.join(path, "index.html")
+    return posixpath.normpath(path)
+
+
 def link_problem(source, url, served, pages):
     """Why `url`, found in the file `source`, does not work; None if it does."""
-    link = url
-    if link.startswith(SITE_URL):
-        source, link = "index.html", link[len(SITE_URL):]
-    parts = urlsplit(link)
+    parts = urlsplit(url.removeprefix(SITE_URL))
     if parts.scheme == "data":
         return None
     if parts.scheme or parts.netloc:
@@ -211,12 +225,7 @@ def link_problem(source, url, served, pages):
         return None  # Checking it would need the network.
     if parts.path.startswith("/"):
         return f"root-relative link leaves the site's folder: {url}"
-    path = source
-    if parts.path:
-        path = posixpath.join(posixpath.dirname(source), unquote(parts.path))
-        if path.endswith(("/", "/.", "/..")) or path in (".", ".."):
-            path = posixpath.join(path, "index.html")
-        path = posixpath.normpath(path)
+    path = resolve(source, url)
     # Compared as text: Pages is case-sensitive, Windows is not.
     if path not in served and path != source:
         return f"broken link: {url}"
@@ -234,15 +243,16 @@ def read_config(config):
     Only a plain list of paths is supported. Anything else is a problem, because a
     misread list could publish work files without notice.
     """
-    excluded, problems, in_list = [], [], False
+    excluded, problems, in_list, indent = [], [], False, None
     for number, line in enumerate(config.splitlines(), 1):
-        item = re.fullmatch(r"\s*-\s+([\"']?)([\w./ -]+?)\1\s*(?:#.*)?", line)
+        item = re.fullmatch(r"( *)- +([\"']?)([\w./ -]+?)\2(?:\s+#.*)?\s*", line)
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         if re.fullmatch(r"exclude:\s*(?:#.*)?", line) and not in_list:
             in_list = True
-        elif item and in_list:
-            excluded.append(item[2])
+        elif item and in_list and indent in (None, item[1]):
+            indent = item[1]
+            excluded.append(item[3])
         else:
             problems.append((number, "only a plain exclude list is supported"))
     return excluded, problems
@@ -264,6 +274,9 @@ def check(files):
     texts = {}
     for path, data in sorted(files.items()):
         if Path(path).suffix in BINARY_SUFFIXES:
+            # Images can carry an author or a path in their metadata.
+            metadata = b"\n".join(re.findall(rb"[ -~]{12,}", data)).decode("ascii")
+            problems += [(path, 1, message) for message in private_data(metadata)]
             continue
         try:
             texts[path] = data.decode("utf-8").replace("\r\n", "\n")
@@ -283,7 +296,7 @@ def check(files):
     for path, page in pages.items():
         problems += [(path, line, message) for line, message in page.problems]
         for line, href in page.current:
-            if href != path:
+            if resolve(path, href) != path:
                 problems.append((path, line, f"aria-current marks another page: {href}"))
 
     for path, text in texts.items():
@@ -299,9 +312,7 @@ def check(files):
             if message:
                 problems.append((path, line, message))
         for number, content in enumerate(text.splitlines(), 1):
-            for name, pattern in PRIVATE:
-                if pattern.search(content):
-                    problems.append((path, number, f"private data: {name}"))
+            problems += [(path, number, message) for message in private_data(content)]
 
     for path in served:
         if Path(path).suffix not in SITE_SUFFIXES:
