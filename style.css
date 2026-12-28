@@ -39,7 +39,7 @@ body {
   margin: 0;
   background: var(--bg);
   color: var(--text);
-  font: 17px/1.6 system-ui, "Segoe UI", Roboto, sans-serif;
+  font: 1.0625rem/1.6 system-ui, "Segoe UI", Roboto, sans-serif;
   overflow-wrap: break-word;
 }
 

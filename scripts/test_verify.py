@@ -206,6 +206,13 @@ class SiteTest(unittest.TestCase):
             "style.css:3: broken link: gone.png",
         )
 
+    def test_text_size_in_px(self):
+        message = "style.css:1: text size in px ignores the size set in the browser"
+        for rule in ("font: 17px/1.6 serif", "font-size: 17px", "font-size: clamp(1px, 1em, 2em)"):
+            with self.subTest(rule):
+                self.assert_found(problems({"style.css": f"a {{ {rule}; }}\n"}), message)
+        self.assertEqual(problems({"style.css": "a { font: 1rem/1.6 b; margin: 1px; }\n"}), [])
+
     def test_work_files_would_be_published(self):
         message = "1: would be published: add it to exclude in _config.yml"
         self.assert_found(problems({"todo.txt": "Do\n"}), f"todo.txt:{message}")

@@ -163,7 +163,7 @@ class Page(HTMLParser):
 
 
 def css_problems(text):
-    """Unbalanced blocks, which would silently drop the rules after them."""
+    """Unbalanced blocks, which silently drop the rules after them, and text sizes in px."""
     # Blank out comments and strings, keeping the line numbers.
     clean = re.sub(
         r"/\*.*?\*/|\"[^\"\n]*\"|'[^'\n]*'",
@@ -175,6 +175,9 @@ def css_problems(text):
     for number, line in enumerate(clean.splitlines(), 1):
         if "/*" in line:
             problems.append((number, "comment is never closed"))
+        if re.search(r"\bfont(?:-size)?\s*:[^;}]*\dpx", line):
+            message = "text size in px ignores the size set in the browser"
+            problems.append((number, message))
         for char in line:
             if char == "{":
                 opened.append(number)
